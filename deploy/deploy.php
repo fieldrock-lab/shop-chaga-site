@@ -337,6 +337,7 @@ function gsc_run() {
     }
     file_put_contents($GSC_OK, (string)time());
     logmsg("Search Console の数字を保存しました（$start〜$end、検索語 " . count($q) . " 件）");
+    return true;
 }
 
 // 状況をClaudeが外から確認できるように、短い状態だけを公開フォルダに書く（秘密の文字は消してから）
@@ -345,7 +346,15 @@ function status_write($msg) {
     $msg = preg_replace('/(github_pat_|ghp_|ya29\.|1\/\/)[A-Za-z0-9_\-\.\/]+/', '[伏せ字]', $msg);
     $tail = is_file($LOG) ? implode('', array_slice(file($LOG), -8)) : '';
     $tail = preg_replace('/(github_pat_|ghp_|ya29\.|1\/\/)[A-Za-z0-9_\-\.\/]+/', '[伏せ字]', $tail);
-    @file_put_contents("$TARGET/deploy-status.txt", date('Y-m-d H:i:s') . " $msg\n---\n$tail");
+    $body = date('Y-m-d H:i:s') . " $msg\n---\n$tail";
+    @file_put_contents("$TARGET/deploy-status.txt", $body);
+    @file_put_contents("$TARGET/zz-status-7f3a.html", '<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><pre>' . htmlspecialchars($body) . '</pre>');
+    // データ保存用の保管場所にも書く（合言葉が使えるとき）
+    global $DATA_TOKENFILE, $DATA_REPO;
+    if (is_file($DATA_TOKENFILE)) {
+        $t = trim(file_get_contents($DATA_TOKENFILE));
+        if ($t !== '') { try { gh_put($t, $DATA_REPO, 'status/status.txt', $body, 'status'); } catch (Exception $e) { @file_put_contents("$TARGET/zz-status-7f3a.html", '<p>GitHub: ' . htmlspecialchars($e->getMessage()) . '</p>', FILE_APPEND); } }
+    }
 }
 
 /* ---------- 実行 ---------- */
@@ -353,7 +362,7 @@ $lockFh = fopen($LOCK, 'c');
 if (!$lockFh || !flock($lockFh, LOCK_EX | LOCK_NB)) { exit(0); }
 try {
     try { deploy_site(); } catch (Exception $e) { logmsg('エラー: ' . $e->getMessage()); }
-    try { gsc_run(); status_write('ok'); }
+    try { if (gsc_run()) status_write('Search Console OK'); }
     catch (Exception $e) { logmsg('Search Console: ' . $e->getMessage()); status_write('Search Console: ' . $e->getMessage()); }
 } finally {
     flock($lockFh, LOCK_UN);
