@@ -230,6 +230,16 @@ function gsc_access_token($key) {
     return $j['access_token'];
 }
 
+function gsc_oauth_token($o) {
+    list($code, $res) = http_req('POST', 'https://oauth2.googleapis.com/token',
+        ['Content-Type: application/x-www-form-urlencoded'],
+        http_build_query(['grant_type' => 'refresh_token', 'refresh_token' => $o['refresh_token'],
+                          'client_id' => $o['client_id'], 'client_secret' => $o['client_secret']]));
+    $j = json_decode($res, true);
+    if ($code !== 200 || empty($j['access_token'])) { throw new Exception("Googleの認証に失敗 HTTP $code " . substr($res, 0, 200)); }
+    return $j['access_token'];
+}
+
 function gsc_query($at, $site, $body) {
     $url = 'https://searchconsole.googleapis.com/webmasters/v3/sites/' . rawurlencode($site) . '/searchAnalytics/query';
     list($code, $res) = http_req('POST', $url, ['Authorization: Bearer ' . $at, 'Content-Type: application/json'], json_encode($body));
@@ -260,13 +270,20 @@ function gh_put($token, $repo, $path, $content, $message) {
 
 function gsc_run() {
     global $BASE, $DATA_REPO, $DATA_TOKENFILE, $GSC_OK, $GSC_TRY;
-    // 鍵と合言葉がそろっていなければ何もしない
-    $key = null;
-    foreach (glob("$BASE/*.json") ?: [] as $f) {
-        $j = json_decode(@file_get_contents($f), true);
-        if (is_array($j) && isset($j['type']) && $j['type'] === 'service_account') { $key = $j; break; }
+    // 許可（OAuth）か鍵（サービスアカウント）と、合言葉がそろっていなければ何もしない
+    $oauth = null;
+    if (is_file("$BASE/gsc_oauth.json")) {
+        $o = json_decode(@file_get_contents("$BASE/gsc_oauth.json"), true);
+        if (!empty($o['refresh_token'])) $oauth = $o;
     }
-    if (!$key || !is_file($DATA_TOKENFILE)) return;
+    $key = null;
+    if (!$oauth) {
+        foreach (glob("$BASE/*.json") ?: [] as $f) {
+            $j = json_decode(@file_get_contents($f), true);
+            if (is_array($j) && isset($j['type']) && $j['type'] === 'service_account') { $key = $j; break; }
+        }
+    }
+    if ((!$oauth && !$key) || !is_file($DATA_TOKENFILE)) return;
     $ghToken = trim(file_get_contents($DATA_TOKENFILE));
     if ($ghToken === '') return;
 
@@ -281,7 +298,7 @@ function gsc_run() {
     file_put_contents($GSC_TRY, (string)time());
     if ($force) @unlink("$BASE/gsc_now.txt");
 
-    $at = gsc_access_token($key);
+    $at = $oauth ? gsc_oauth_token($oauth) : gsc_access_token($key);
 
     // 見られるサイトを探す（URL形式・ドメイン形式のどちらでも）
     list($code, $res) = http_req('GET', 'https://searchconsole.googleapis.com/webmasters/v3/sites', ['Authorization: Bearer ' . $at]);
