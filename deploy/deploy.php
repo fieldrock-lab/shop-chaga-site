@@ -307,7 +307,12 @@ function gsc_run() {
     foreach ((isset($j['siteEntry']) ? $j['siteEntry'] : []) as $s) {
         if (strpos($s['siteUrl'], 'shop-chaga.com') !== false) { $site = $s['siteUrl']; break; }
     }
-    if (!$site) { throw new Exception('Search Console に shop-chaga.com の閲覧権限がまだありません（ユーザー追加待ち）'); }
+    if (!$site) {
+        $names = [];
+        foreach ((isset($j['siteEntry']) ? $j['siteEntry'] : []) as $s) { $names[] = $s['siteUrl'] . '(' . $s['permissionLevel'] . ')'; }
+        $who = $oauth ? 'OAuth' : ('サービスアカウント ' . $key['client_email']);
+        throw new Exception("shop-chaga.com が見つかりません。方式=$who HTTP=$code 見えるサイト=[" . implode(', ', $names) . '] ' . ($code !== 200 ? substr($res, 0, 200) : ''));
+    }
 
     // データは2〜3日遅れて確定するので、3日前までの28日間
     $end   = date('Y-m-d', strtotime('-3 days'));
