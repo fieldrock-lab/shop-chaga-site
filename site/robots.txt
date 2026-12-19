@@ -1,4 +1,5 @@
 User-agent: *
 Allow: /
+Disallow: /deploy-status.txt
 
 Sitemap: https://shop-chaga.com/sitemap.xml

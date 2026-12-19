@@ -293,7 +293,7 @@ function gsc_run() {
     $force = is_file("$BASE/gsc_now.txt");
     if (!$force) {
         if (time() - $lastOk < 6.5 * 86400) return;
-        if (time() - $lastTry < 6 * 3600) return;
+        if (time() - $lastTry < ($lastOk ? 6 * 3600 : 3000)) return;
     }
     file_put_contents($GSC_TRY, (string)time());
     if ($force) @unlink("$BASE/gsc_now.txt");
@@ -339,12 +339,22 @@ function gsc_run() {
     logmsg("Search Console の数字を保存しました（$start〜$end、検索語 " . count($q) . " 件）");
 }
 
+// 状況をClaudeが外から確認できるように、短い状態だけを公開フォルダに書く（秘密の文字は消してから）
+function status_write($msg) {
+    global $TARGET, $LOG;
+    $msg = preg_replace('/(github_pat_|ghp_|ya29\.|1\/\/)[A-Za-z0-9_\-\.\/]+/', '[伏せ字]', $msg);
+    $tail = is_file($LOG) ? implode('', array_slice(file($LOG), -8)) : '';
+    $tail = preg_replace('/(github_pat_|ghp_|ya29\.|1\/\/)[A-Za-z0-9_\-\.\/]+/', '[伏せ字]', $tail);
+    @file_put_contents("$TARGET/deploy-status.txt", date('Y-m-d H:i:s') . " $msg\n---\n$tail");
+}
+
 /* ---------- 実行 ---------- */
 $lockFh = fopen($LOCK, 'c');
 if (!$lockFh || !flock($lockFh, LOCK_EX | LOCK_NB)) { exit(0); }
 try {
     try { deploy_site(); } catch (Exception $e) { logmsg('エラー: ' . $e->getMessage()); }
-    try { gsc_run(); }     catch (Exception $e) { logmsg('Search Console: ' . $e->getMessage()); }
+    try { gsc_run(); status_write('ok'); }
+    catch (Exception $e) { logmsg('Search Console: ' . $e->getMessage()); status_write('Search Console: ' . $e->getMessage()); }
 } finally {
     flock($lockFh, LOCK_UN);
 }
