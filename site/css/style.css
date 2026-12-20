@@ -1044,3 +1044,10 @@ img[src*="0120-45-8648"] { width:260px; height:auto; }
 img[src*="070-8445-1122"] { width:224px; height:auto; }
 /* 2026-12-17 smartphone: hide big freedial block (hero has a call button) */
 @media screen and (max-width:767px) { .tel_navi2 .header_tel { display:none !important; } }
+
+/* 2列の商品を同じ高さにそろえ、下の線の位置を合わせる */
+@media screen and (min-width:768px) {
+  .cols-even ul { display:flex; flex-wrap:wrap; }
+  .cols-even li { float:none; display:flex; flex-direction:column; }
+  .cols-even li hr { margin-top:auto; width:100%; }
+}
