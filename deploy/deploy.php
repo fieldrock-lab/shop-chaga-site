@@ -287,62 +287,72 @@ function gsc_run() {
     $ghToken = trim(file_get_contents($DATA_TOKENFILE));
     if ($ghToken === '') return;
 
-    // 週1回（成功から6日半）。失敗したときは6時間あけて再挑戦。
-    $lastOk  = is_file($GSC_OK)  ? (int)trim(file_get_contents($GSC_OK))  : 0;
-    $lastTry = is_file($GSC_TRY) ? (int)trim(file_get_contents($GSC_TRY)) : 0;
+    // 取りに行くサイト（保存先フォルダ・最後に成功した時刻のファイル）
+    $targets = [
+        ['match' => 'shop-chaga.com', 'dir' => '',            'ok' => $GSC_OK,              'try' => $GSC_TRY],
+        ['match' => 'quiz-oukan.jp',  'dir' => 'quiz-oukan/', 'ok' => "$BASE/gsc_quiz_ok.txt", 'try' => "$BASE/gsc_quiz_try.txt"],
+    ];
     $force = is_file("$BASE/gsc_now.txt");
-    if (!$force) {
-        if (time() - $lastOk < 6.5 * 86400) return;
-        if (time() - $lastTry < ($lastOk ? 6 * 3600 : 3000)) return;
+    $due = [];
+    foreach ($targets as $t) {
+        $lastOk  = is_file($t['ok'])  ? (int)trim(file_get_contents($t['ok']))  : 0;
+        $lastTry = is_file($t['try']) ? (int)trim(file_get_contents($t['try'])) : 0;
+        // 週1回（成功から6日半）。失敗したときは6時間あけて再挑戦（まだ一度も成功していなければ毎時）。
+        if ($force || (time() - $lastOk >= 6.5 * 86400 && time() - $lastTry >= ($lastOk ? 6 * 3600 : 3000))) $due[] = $t;
     }
-    file_put_contents($GSC_TRY, (string)time());
+    if (!$due) return false;
     if ($force) @unlink("$BASE/gsc_now.txt");
 
     $at = $oauth ? gsc_oauth_token($oauth) : gsc_access_token($key);
-
-    // 見られるサイトを探す（URL形式・ドメイン形式のどちらでも）
     list($code, $res) = http_req('GET', 'https://searchconsole.googleapis.com/webmasters/v3/sites', ['Authorization: Bearer ' . $at]);
-    $site = null;
     $j = json_decode($res, true);
-    foreach ((isset($j['siteEntry']) ? $j['siteEntry'] : []) as $s) {
-        if (strpos($s['siteUrl'], 'shop-chaga.com') !== false) { $site = $s['siteUrl']; break; }
+    $entries = isset($j['siteEntry']) ? $j['siteEntry'] : [];
+
+    $saved = false; $errors = [];
+    foreach ($due as $t) {
+        file_put_contents($t['try'], (string)time());
+        $site = null;
+        foreach ($entries as $e) { if (strpos($e['siteUrl'], $t['match']) !== false) { $site = $e['siteUrl']; break; } }
+        if (!$site) {
+            $names = [];
+            foreach ($entries as $e) { $names[] = $e['siteUrl'] . '(' . $e['permissionLevel'] . ')'; }
+            $who = $oauth ? 'OAuth' : ('サービスアカウント ' . $key['client_email']);
+            $errors[] = "{$t['match']} が見つかりません。方式=$who HTTP=$code 見えるサイト=[" . implode(', ', $names) . ']';
+            continue;
+        }
+        try {
+            // データは2〜3日遅れて確定するので、3日前までの28日間
+            $end   = date('Y-m-d', strtotime('-3 days'));
+            $start = date('Y-m-d', strtotime('-30 days'));
+            $base  = ['startDate' => $start, 'endDate' => $end, 'rowLimit' => 1000];
+            $q  = gsc_query($at, $site, $base + ['dimensions' => ['query']]);
+            $p  = gsc_query($at, $site, $base + ['dimensions' => ['page']]);
+            $qp = gsc_query($at, $site, $base + ['dimensions' => ['query', 'page']]);
+            $d  = gsc_query($at, $site, ['startDate' => date('Y-m-d', strtotime('-93 days')), 'endDate' => $end, 'dimensions' => ['date'], 'rowLimit' => 1000]);
+            $sum = ['site' => $site, 'start' => $start, 'end' => $end, 'clicks' => 0, 'impressions' => 0, 'queries' => count($q), 'generated' => date('c')];
+            foreach ($q as $r) { $sum['clicks'] += $r['clicks']; $sum['impressions'] += $r['impressions']; }
+            $day = date('Y-m-d');
+            $msg = "Search Console {$t['match']} $start〜$end";
+            $files = [
+                'queries.csv'     => rows_csv($q,  ['query']),
+                'pages.csv'       => rows_csv($p,  ['page']),
+                'query_pages.csv' => rows_csv($qp, ['query', 'page']),
+                'daily.csv'       => rows_csv($d,  ['date']),
+                'summary.json'    => json_encode($sum, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT),
+            ];
+            foreach ($files as $name => $content) {
+                gh_put($ghToken, $DATA_REPO, "{$t['dir']}weekly/$day/$name", $content, $msg);
+                gh_put($ghToken, $DATA_REPO, "{$t['dir']}latest/$name", $content, $msg);
+            }
+            file_put_contents($t['ok'], (string)time());
+            logmsg("Search Console {$t['match']} を保存しました（$start〜$end、検索語 " . count($q) . " 件）");
+            $saved = true;
+        } catch (Exception $e) {
+            $errors[] = "{$t['match']}: " . $e->getMessage();
+        }
     }
-    if (!$site) {
-        $names = [];
-        foreach ((isset($j['siteEntry']) ? $j['siteEntry'] : []) as $s) { $names[] = $s['siteUrl'] . '(' . $s['permissionLevel'] . ')'; }
-        $who = $oauth ? 'OAuth' : ('サービスアカウント ' . $key['client_email']);
-        throw new Exception("shop-chaga.com が見つかりません。方式=$who HTTP=$code 見えるサイト=[" . implode(', ', $names) . '] ' . ($code !== 200 ? substr($res, 0, 200) : ''));
-    }
-
-    // データは2〜3日遅れて確定するので、3日前までの28日間
-    $end   = date('Y-m-d', strtotime('-3 days'));
-    $start = date('Y-m-d', strtotime('-30 days'));
-    $base  = ['startDate' => $start, 'endDate' => $end, 'rowLimit' => 1000];
-
-    $q = gsc_query($at, $site, $base + ['dimensions' => ['query']]);
-    $p = gsc_query($at, $site, $base + ['dimensions' => ['page']]);
-    $qp = gsc_query($at, $site, $base + ['dimensions' => ['query', 'page']]);
-    $d = gsc_query($at, $site, ['startDate' => date('Y-m-d', strtotime('-93 days')), 'endDate' => $end, 'dimensions' => ['date'], 'rowLimit' => 1000]);
-
-    $sum = ['site' => $site, 'start' => $start, 'end' => $end, 'clicks' => 0, 'impressions' => 0, 'queries' => count($q), 'generated' => date('c')];
-    foreach ($q as $r) { $sum['clicks'] += $r['clicks']; $sum['impressions'] += $r['impressions']; }
-
-    $day = date('Y-m-d');
-    $msg = "Search Console $start〜$end";
-    $files = [
-        'queries.csv'      => rows_csv($q,  ['query']),
-        'pages.csv'        => rows_csv($p,  ['page']),
-        'query_pages.csv'  => rows_csv($qp, ['query', 'page']),
-        'daily.csv'        => rows_csv($d,  ['date']),
-        'summary.json'     => json_encode($sum, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT),
-    ];
-    foreach ($files as $name => $content) {
-        gh_put($ghToken, $DATA_REPO, "weekly/$day/$name", $content, $msg);
-        gh_put($ghToken, $DATA_REPO, "latest/$name", $content, $msg);
-    }
-    file_put_contents($GSC_OK, (string)time());
-    logmsg("Search Console の数字を保存しました（$start〜$end、検索語 " . count($q) . " 件）");
-    return true;
+    if ($errors) { throw new Exception(implode(' / ', $errors)); }
+    return $saved;
 }
 
 // 状況をClaudeが外から確認できるように、短い状態だけを公開フォルダに書く（秘密の文字は消してから）
