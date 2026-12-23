@@ -18,7 +18,6 @@
 <script type="text/javascript" src="js/jquery.smoothscroll.js"></script>
 <script type="text/javascript" src="js/jquery.scrollshow.js"></script>
 <script type="text/javascript" src="js/jquery.rollover.js"></script>
-<script type="text/javascript" src="js/jquery.slidewide.js"></script>
 
 <script>
 $(function($){
@@ -28,26 +27,6 @@ $(function($){
 		$('html').smoothscroll({easing : 'swing', speed : 1000, margintop : 10, headerfix : $('nav')});
 	}
 	$('.totop').scrollshow({position : 500});
-	$('.slide').slidewide({
-		touch         : true,
-		touchDistance : '80',
-		autoSlide     : true,
-		repeat        : true,
-		interval      : 3000,
-		duration      : 500,
-		easing        : 'swing',
-		imgHoverStop  : true,
-		navHoverStop  : true,
-		prevPosition  : 0,
-		nextPosition  : 0,
-		viewSlide     : 1,
-		baseWidth     : 980,
-		navImg        : false,
-		navImgCustom  : false,
-		navImgSuffix  : ''
-	});
-	$('.slidePrev img').rollover();
-	$('.slideNext img').rollover();
 	});
 </script>
 <!--[if lt IE 9]>
