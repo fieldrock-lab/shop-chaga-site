@@ -1051,3 +1051,6 @@ img[src*="070-8445-1122"] { width:224px; height:auto; }
   .cols-even li { float:none; display:flex; flex-direction:column; }
   .cols-even li hr { margin-top:auto; width:100%; }
 }
+
+/* 2026-12-23 italic off */
+em,i,cite,address,var,dfn{font-style:normal;}
