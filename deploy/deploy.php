@@ -355,6 +355,129 @@ function gsc_run() {
     return $saved;
 }
 
+/* ---------- 4) Googleアナリティクスの数字の取得（サイト全体のアクセス数） ---------- */
+$GA_MEASUREMENT = 'G-SNF1DCJEBV';
+
+// 許可がまだなら、1回だけ使う許可ページ（ga-auth.php）を公開フォルダに置き、その場所を状態ファイルに書く
+function ga_auth_install() {
+    global $BASE, $TARGET;
+    if (is_file("$BASE/ga_oauth.json") || is_file("$TARGET/ga-auth.php")) return null;
+    if (!glob("$BASE/client_secret*.json")) return null;
+    $key = bin2hex(random_bytes(16));
+    file_put_contents("$BASE/ga_auth_key.txt", $key);
+    $page = <<<'PAGE'
+<?php
+// アナリティクスとSearch Consoleの読み取り許可を1回だけもらうページ（使い終わると自動で消えます）
+$KEY = '__KEY__';
+$DEPLOY = dirname(__DIR__) . '/deploy';
+$REDIRECT = 'https://shop-chaga.com/ga-auth.php';
+$SCOPE = 'https://www.googleapis.com/auth/analytics.readonly https://www.googleapis.com/auth/webmasters.readonly';
+header('Content-Type: text/html; charset=UTF-8');
+header('X-Robots-Tag: noindex, nofollow');
+function page($m) { echo '<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex"><body style="font-family:sans-serif;max-width:640px;margin:40px auto;font-size:18px;line-height:1.7">' . $m . '</body>'; exit; }
+$given = isset($_GET['k']) ? $_GET['k'] : (isset($_GET['state']) ? $_GET['state'] : '');
+if (!hash_equals($KEY, (string)$given)) { http_response_code(404); exit; }
+$client = null;
+foreach (glob("$DEPLOY/client_secret*.json") ?: [] as $f) { $j = json_decode(@file_get_contents($f), true); if (isset($j['web']['client_id'])) { $client = $j['web']; break; } }
+if (!$client) page('鍵のファイルが見つかりません。');
+if (isset($_GET['error'])) page('許可されませんでした（' . htmlspecialchars($_GET['error']) . '）。もう一度このページを開いてやり直してください。');
+if (!isset($_GET['code'])) {
+    header('Location: https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query(['client_id' => $client['client_id'], 'redirect_uri' => $REDIRECT, 'response_type' => 'code', 'scope' => $SCOPE, 'access_type' => 'offline', 'prompt' => 'consent', 'state' => $KEY]));
+    exit;
+}
+$ch = curl_init('https://oauth2.googleapis.com/token');
+curl_setopt_array($ch, [CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_POSTFIELDS => http_build_query(['code' => $_GET['code'], 'client_id' => $client['client_id'], 'client_secret' => $client['client_secret'], 'redirect_uri' => $REDIRECT, 'grant_type' => 'authorization_code'])]);
+$res = curl_exec($ch); $code = curl_getinfo($ch, CURLINFO_HTTP_CODE); curl_close($ch);
+$j = json_decode($res, true);
+if ($code !== 200 || empty($j['refresh_token'])) page('うまく受け取れませんでした（HTTP ' . (int)$code . '）。この画面をClaudeに見せてください。');
+if (strpos((string)(isset($j['scope']) ? $j['scope'] : ''), 'analytics') === false) page('アナリティクスの許可にチェックが入っていませんでした。もう一度このページを開き、すべての項目にチェックを入れて許可してください。');
+$save = ['client_id' => $client['client_id'], 'client_secret' => $client['client_secret'], 'refresh_token' => $j['refresh_token'], 'scope' => $j['scope'], 'created' => date('c')];
+file_put_contents("$DEPLOY/ga_oauth.json", json_encode($save, JSON_PRETTY_PRINT)); chmod("$DEPLOY/ga_oauth.json", 0600);
+@file_put_contents("$DEPLOY/ga_now.txt", '1');
+@unlink(__FILE__);
+page('<h2>完了しました</h2><p>アクセス数を読み取る許可を受け取りました。このページは自動で消えました。次の毎時30分に、1回目の数字の取得が自動で行われます。このタブは閉じてかまいません。</p>');
+PAGE;
+    file_put_contents("$TARGET/ga-auth.php", str_replace('__KEY__', $key, $page));
+    return "https://shop-chaga.com/ga-auth.php?k=$key";
+}
+
+function ga_api($at, $method, $url, $body = null) {
+    $h = ['Authorization: Bearer ' . $at];
+    if ($body !== null) $h[] = 'Content-Type: application/json';
+    list($code, $res) = http_req($method, $url, $h, $body === null ? null : json_encode($body));
+    if ($code !== 200) throw new Exception("アナリティクス取得失敗 HTTP $code " . substr($res, 0, 300));
+    return json_decode($res, true);
+}
+
+function ga_csv($rep) {
+    $fh = fopen('php://temp', 'r+');
+    $head = [];
+    foreach ((isset($rep['dimensionHeaders']) ? $rep['dimensionHeaders'] : []) as $d) $head[] = $d['name'];
+    foreach ((isset($rep['metricHeaders']) ? $rep['metricHeaders'] : []) as $m) $head[] = $m['name'];
+    fputcsv($fh, $head);
+    foreach ((isset($rep['rows']) ? $rep['rows'] : []) as $r) {
+        $line = [];
+        foreach ($r['dimensionValues'] as $v) $line[] = $v['value'];
+        foreach ($r['metricValues'] as $v) $line[] = $v['value'];
+        fputcsv($fh, $line);
+    }
+    rewind($fh);
+    return stream_get_contents($fh);
+}
+
+function ga_run() {
+    global $BASE, $DATA_REPO, $DATA_TOKENFILE, $GA_MEASUREMENT;
+    if (!is_file("$BASE/ga_oauth.json") || !is_file($DATA_TOKENFILE)) return false;
+    $o = json_decode(@file_get_contents("$BASE/ga_oauth.json"), true);
+    if (empty($o['refresh_token'])) return false;
+    $ghToken = trim(file_get_contents($DATA_TOKENFILE));
+    if ($ghToken === '') return false;
+    $okF = "$BASE/ga_last_ok.txt"; $tryF = "$BASE/ga_last_try.txt";
+    $lastOk  = is_file($okF)  ? (int)trim(file_get_contents($okF))  : 0;
+    $lastTry = is_file($tryF) ? (int)trim(file_get_contents($tryF)) : 0;
+    $force = is_file("$BASE/ga_now.txt");
+    if (!$force && !(time() - $lastOk >= 6.5 * 86400 && time() - $lastTry >= ($lastOk ? 6 * 3600 : 3000))) return false;
+    if ($force) @unlink("$BASE/ga_now.txt");
+    file_put_contents($tryF, (string)time());
+
+    $at = gsc_oauth_token($o);
+    // サイトの計測番号（G-…）に合うプロパティを探す（見つかったら覚えておく）
+    $prop = is_file("$BASE/ga_property.txt") ? trim(file_get_contents("$BASE/ga_property.txt")) : '';
+    if ($prop === '') {
+        $sum = ga_api($at, 'GET', 'https://analyticsadmin.googleapis.com/v1beta/accountSummaries?pageSize=200');
+        $seen = [];
+        foreach ((isset($sum['accountSummaries']) ? $sum['accountSummaries'] : []) as $a) {
+            foreach ((isset($a['propertySummaries']) ? $a['propertySummaries'] : []) as $p) {
+                $seen[] = $p['property'] . '(' . (isset($p['displayName']) ? $p['displayName'] : '') . ')';
+                $ds = ga_api($at, 'GET', 'https://analyticsadmin.googleapis.com/v1beta/' . $p['property'] . '/dataStreams');
+                foreach ((isset($ds['dataStreams']) ? $ds['dataStreams'] : []) as $st) {
+                    if (isset($st['webStreamData']['measurementId']) && $st['webStreamData']['measurementId'] === $GA_MEASUREMENT) { $prop = $p['property']; break 3; }
+                }
+            }
+        }
+        if ($prop === '') throw new Exception("$GA_MEASUREMENT のプロパティが見つかりません。見えるプロパティ=[" . implode(', ', $seen) . ']');
+        file_put_contents("$BASE/ga_property.txt", $prop);
+    }
+    $run = function ($body) use ($at, $prop) { return ga_api($at, 'POST', "https://analyticsdata.googleapis.com/v1beta/$prop:runReport", $body); };
+    $r28 = [['startDate' => '28daysAgo', 'endDate' => 'yesterday']];
+    $daily    = $run(['dateRanges' => [['startDate' => '93daysAgo', 'endDate' => 'yesterday']], 'dimensions' => [['name' => 'date']], 'metrics' => [['name' => 'activeUsers'], ['name' => 'sessions'], ['name' => 'screenPageViews']], 'orderBys' => [['dimension' => ['dimensionName' => 'date']]], 'limit' => 1000]);
+    $channels = $run(['dateRanges' => $r28, 'dimensions' => [['name' => 'sessionDefaultChannelGroup']], 'metrics' => [['name' => 'sessions'], ['name' => 'activeUsers']], 'limit' => 50]);
+    $sources  = $run(['dateRanges' => $r28, 'dimensions' => [['name' => 'sessionSource'], ['name' => 'sessionMedium']], 'metrics' => [['name' => 'sessions']], 'orderBys' => [['metric' => ['metricName' => 'sessions'], 'desc' => true]], 'limit' => 50]);
+    $pages    = $run(['dateRanges' => $r28, 'dimensions' => [['name' => 'pagePath']], 'metrics' => [['name' => 'screenPageViews'], ['name' => 'activeUsers']], 'orderBys' => [['metric' => ['metricName' => 'screenPageViews'], 'desc' => true]], 'limit' => 100]);
+    $total    = $run(['dateRanges' => $r28, 'metrics' => [['name' => 'activeUsers'], ['name' => 'sessions'], ['name' => 'screenPageViews']]]);
+    $t = isset($total['rows'][0]['metricValues']) ? $total['rows'][0]['metricValues'] : [];
+    $summary = ['property' => $prop, 'range' => '28daysAgo〜yesterday', 'activeUsers' => isset($t[0]) ? (int)$t[0]['value'] : 0, 'sessions' => isset($t[1]) ? (int)$t[1]['value'] : 0, 'pageViews' => isset($t[2]) ? (int)$t[2]['value'] : 0, 'generated' => date('c')];
+    $files = ['daily.csv' => ga_csv($daily), 'channels.csv' => ga_csv($channels), 'sources.csv' => ga_csv($sources), 'pages.csv' => ga_csv($pages), 'summary.json' => json_encode($summary, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)];
+    $day = date('Y-m-d');
+    foreach ($files as $name => $content) {
+        gh_put($ghToken, $DATA_REPO, "ga/weekly/$day/$name", $content, "Analytics $day");
+        gh_put($ghToken, $DATA_REPO, "ga/latest/$name", $content, "Analytics $day");
+    }
+    file_put_contents($okF, (string)time());
+    logmsg("アナリティクスを保存しました（28日間 訪問者 {$summary['activeUsers']}・ページ表示 {$summary['pageViews']}）");
+    return true;
+}
+
 // 状況をClaudeが外から確認できるように、短い状態だけを公開フォルダに書く（秘密の文字は消してから）
 function status_write($msg) {
     global $TARGET, $LOG;
@@ -379,6 +502,19 @@ try {
     try { deploy_site(); } catch (Exception $e) { logmsg('エラー: ' . $e->getMessage()); }
     try { if (gsc_run()) status_write('Search Console OK'); }
     catch (Exception $e) { logmsg('Search Console: ' . $e->getMessage()); status_write('Search Console: ' . $e->getMessage()); }
+    try {
+        $u = ga_auth_install();
+        if ($u) {
+            // 合言葉つきの場所は公開フォルダに書かず、非公開のデータ保管場所にだけ書く
+            $t = is_file($DATA_TOKENFILE) ? trim(file_get_contents($DATA_TOKENFILE)) : '';
+            if ($t !== '') gh_put($t, $DATA_REPO, 'status/ga-auth-url.txt', $u . "\n", 'ga auth url');
+            logmsg('アナリティクスの許可ページを置きました');
+            status_write('アナリティクスの許可ページを置きました');
+        }
+    }
+    catch (Exception $e) { logmsg('許可ページ: ' . $e->getMessage()); }
+    try { if (ga_run()) status_write('Analytics OK'); }
+    catch (Exception $e) { logmsg('アナリティクス: ' . $e->getMessage()); status_write('アナリティクス: ' . $e->getMessage()); }
 } finally {
     flock($lockFh, LOCK_UN);
 }
